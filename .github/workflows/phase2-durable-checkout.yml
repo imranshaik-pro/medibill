@@ -1,0 +1,104 @@
+name: MediBill Phase 2 durable checkout
+on:
+  push:
+    branches: [benchmark/phase2-durable-checkout]
+    paths: [benchmark/phase2.run]
+permissions: {}
+concurrency:
+  group: medibill-phase2-durable-checkout
+  cancel-in-progress: false
+jobs:
+  durable-checkout:
+    if: github.repository == 'imranshaik-pro/medibill' && github.event.repository.private == false && github.ref == 'refs/heads/benchmark/phase2-durable-checkout'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.23.5'
+      - name: Verify runner and synchronized writes
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          scratch=$(mktemp -d "$RUNNER_TEMP/medibill-XXXXXX")
+          printf 'MEDIBILL_SCRATCH=%s\n' "$scratch" >> "$GITHUB_ENV"
+          uname -m
+          lscpu
+          free -m
+          systemd-detect-virt --vm
+          findmnt -T "$scratch" -o SOURCE,FSTYPE,OPTIONS
+          df -hT "$scratch"
+          lsblk -o NAME,TYPE,ROTA,MODEL,FSTYPE,MOUNTPOINTS
+          test "$(uname -m)" = x86_64
+          test "$(nproc)" -ge 4
+          test "$(awk '/MemTotal/{ print int($2/1024) }' /proc/meminfo)" -ge 12000
+          test "$(df -Pk "$scratch" | awk 'NR==2{print $4}')" -ge 3145728
+          test "$(findmnt -T "$scratch" -n -o FSTYPE)" = ext4
+          device=$(findmnt -T "$scratch" -n -o SOURCE)
+          test -b "$device"
+          test "$(lsblk -dn -o ROTA "$device")" = 0
+          python3 - "$scratch" <<'PY'
+          import pathlib
+          import sqlite3
+          import sys
+          import time
+
+          path = pathlib.Path(sys.argv[1]) / "storage-preflight.sqlite"
+          with sqlite3.connect(path, isolation_level=None) as db:
+              assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+              db.execute("PRAGMA synchronous=FULL")
+              db.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
+              started = time.perf_counter()
+              for i in range(10):
+                  db.execute("INSERT INTO probe VALUES (?)", (i,))
+              elapsed = time.perf_counter() - started
+              print(f"Ten fully synchronized commits: {elapsed:.3f}s")
+              assert elapsed <= 1, "SSD preflight exceeded one second"
+          PY
+      - name: Fetch the approved sealed benchmark input
+        shell: bash
+        env:
+          MEDIBILL_BUNDLE_URL: ${{ secrets.MEDIBILL_BENCHMARK_BUNDLE_URL }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import pathlib
+          import urllib.parse
+          import urllib.request
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          try:
+              url = os.environ["MEDIBILL_BUNDLE_URL"]
+              parsed = urllib.parse.urlsplit(url)
+              if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+                  raise ValueError()
+              opener = urllib.request.build_opener(NoRedirect())
+              with opener.open(url, timeout=30) as response:
+                  data = response.read(8 * 1024 * 1024 + 1)
+              if len(data) > 8 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != "b27210be86eca09793509c94a23313346d085217800965bdcd58dc85737d27fe":
+                  raise ValueError()
+              path = pathlib.Path(os.environ["MEDIBILL_SCRATCH"]) / "fixture.tgz"
+              with path.open("xb") as file:
+                  file.write(data)
+          except Exception:
+              raise SystemExit("Private fixture download failed or checksum did not match") from None
+          print("Sealed package SHA-256 verified")
+          PY
+      - name: Run the exact synthetic checkout workload
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$MEDIBILL_SCRATCH"
+          tar -xzf fixture.tgz
+          cd performance-package
+          sha256sum --check --quiet SHA256SUMS
+          npm ci --include=dev --no-audit --no-fund
+          bash run.sh "$MEDIBILL_SCRATCH"
